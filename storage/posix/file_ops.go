@@ -128,6 +128,18 @@ func createEx(name string, d []byte) error {
 			// Wrap the error here because we need to know if it's os.ErrExists at higher levels.
 			return fmt.Errorf("failed to link temporary file to target %q: %w", name, err)
 		}
+		// Ensure file contents are durable at the target name as well.
+		if f, err := os.OpenFile(name, os.O_RDONLY|syscall.O_CLOEXEC, 0); err != nil {
+			return fmt.Errorf("failed to open target for sync: %w", err)
+		} else {
+			if err := f.Sync(); err != nil {
+				_ = f.Close()
+				return fmt.Errorf("failed to sync target file: %w", err)
+			}
+			if err := f.Close(); err != nil {
+				return fmt.Errorf("failed to close synced target: %w", err)
+			}
+		}
 		return nil
 	})
 }
@@ -140,18 +152,30 @@ func overwrite(name string, d []byte) error {
 		return fmt.Errorf("failed to make directory structure: %w", err)
 	}
 	return syncDir(dir, func() error {
-		dir, _ := filepath.Split(name)
-		if err := mkdirAll(dir, dirPerm); err != nil {
-			return fmt.Errorf("failed to make entries directory structure: %w", err)
-		}
-
-		tmpName, err := createTemp(name, d)
+		tmpName, err := createTemp(filepath.Join(dir, "tessera-"), d)
 		if err != nil {
 			return fmt.Errorf("failed to create temp file: %v", err)
 		}
+		defer func() {
+			if err := os.Remove(tmpName); err != nil && !os.IsNotExist(err) {
+				klog.Warningf("Failed to remove temporary file %q: %v", tmpName, err)
+			}
+		}()
 
 		if err := os.Rename(tmpName, name); err != nil {
 			return fmt.Errorf("failed to rename temporary file to target %q: %w", name, err)
+		}
+		// Fsync the new target file to ensure contents are durable before returning.
+		if f, err := os.OpenFile(name, os.O_RDONLY|syscall.O_CLOEXEC, 0); err != nil {
+			return fmt.Errorf("failed to open target for sync: %w", err)
+		} else {
+			if err := f.Sync(); err != nil {
+				_ = f.Close()
+				return fmt.Errorf("failed to sync target file: %w", err)
+			}
+			if err := f.Close(); err != nil {
+				return fmt.Errorf("failed to close synced target: %w", err)
+			}
 		}
 		return nil
 	})

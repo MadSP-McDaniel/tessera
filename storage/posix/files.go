@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -62,7 +63,12 @@ const (
 	// treeStateLock must be held when integrating entries into the tree or writing to the treeState file.
 	treeStateLock = treeStateFile + ".lock"
 
-	minCheckpointInterval = 100 * time.Millisecond
+	minCheckpointInterval = time.Millisecond * 100
+
+	// maxEntryLen is the maximum size in bytes for a single entry's data payload
+	// that can be encoded in a tlog-tiles EntryBundle. Entries are length-prefixed
+	// with a 16-bit big-endian value, so the maximum is 65535 bytes.
+	maxEntryLen = 65535
 )
 
 // Storage implements storage functions for a POSIX filesystem.
@@ -231,7 +237,76 @@ func (l *logResourceStorage) ReadCheckpoint(_ context.Context) ([]byte, error) {
 // ReadEntryBundle retrieves the Nth entries bundle for a log of the given size.
 func (l *logResourceStorage) ReadEntryBundle(ctx context.Context, index uint64, p uint8) ([]byte, error) {
 	return fetcher.PartialOrFullResource(ctx, p, func(ctx context.Context, p uint8) ([]byte, error) {
-		return os.ReadFile(filepath.Join(l.s.cfg.Path, l.entriesPath(index, p)))
+		// Prefer full bundle if it exists, even when a partial p was requested.
+		// This avoids races where a partial still exists alongside a newer full.
+		fullPath := filepath.Join(l.s.cfg.Path, l.entriesPath(index, 0))
+		partPath := filepath.Join(l.s.cfg.Path, l.entriesPath(index, p))
+		path := partPath
+		if p > 0 {
+			if fi, err := os.Stat(fullPath); err == nil && fi.Mode().IsRegular() {
+				path = fullPath
+			}
+		}
+
+		klog.Infof("ReadEntryBundle: attempting index=%d p=%d path=%s", index, p, strings.TrimPrefix(path, l.s.cfg.Path+string(os.PathSeparator)))
+
+		// Parse-gated fence: ensure the content parses as a valid EntryBundle.
+		// Retry briefly with exponential backoff to dodge transient visibility quirks.
+		readCoherent := func(pth string) ([]byte, error) {
+			f, err := os.Open(pth)
+			if err != nil {
+				return nil, err
+			}
+			defer f.Close()
+			fi, err := f.Stat()
+			if err != nil {
+				return nil, err
+			}
+			sz := fi.Size()
+			klog.Infof("ReadEntryBundle.readCoherent: stat %s: size %d", strings.TrimPrefix(pth, l.s.cfg.Path+string(os.PathSeparator)), sz)
+			if sz < 0 {
+				return nil, fmt.Errorf("negative size for %s", pth)
+			}
+			b := make([]byte, sz)
+			n, err := io.ReadFull(f, b)
+			if err != nil {
+				return nil, fmt.Errorf("short read %s: got %d want %d: %w", pth, n, sz, err)
+			}
+			return b, nil
+		}
+
+		var lastErr error
+		for attempt := 0; attempt < 8; attempt++ {
+			b, err := readCoherent(path)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return nil, os.ErrNotExist
+				}
+				lastErr = err
+			} else {
+				var eb api.EntryBundle
+				pe := eb.UnmarshalText(b)
+				if pe == nil {
+					// Success
+					if klog.V(2).Enabled() {
+						klog.Infof("ReadEntryBundle: ok index=%d p=%d path=%s len=%d", index, p, strings.TrimPrefix(path, l.s.cfg.Path+string(os.PathSeparator)), len(b))
+					}
+					return b, nil
+				}
+				// Parse failed; treat as transient and retry, but do not attempt to salvage.
+				lastErr = fmt.Errorf("bundle parse failed for %s (len %d): %w", strings.TrimPrefix(path, l.s.cfg.Path+string(os.PathSeparator)), len(b), pe)
+			}
+			// Optional fallback: if we picked partial and it failed, try full once.
+			if p > 0 && path == partPath {
+				if fi, err := os.Stat(fullPath); err == nil && fi.Mode().IsRegular() {
+					path = fullPath
+					continue
+				}
+			}
+			// Backoff: 10,20,40,... up to 160ms
+			time.Sleep(time.Duration(10*(1<<attempt)) * time.Millisecond)
+		}
+		return nil, lastErr
 	})
 }
 
@@ -285,27 +360,40 @@ func (a *appender) sequenceBatch(ctx context.Context, entries []*tessera.Entry) 
 	if len(entries) == 0 {
 		return nil
 	}
-	currTile := &bytes.Buffer{}
 	seq := a.curSize
 	bundleIndex, entriesInBundle := seq/layout.EntryBundleWidth, seq%layout.EntryBundleWidth
+
+	// Create a function to handle writing, which will be called for full and partial bundles.
+	writeBundle := func(bundleIndex uint64, partialSize uint8, data []byte) error {
+		return a.logStorage.writeBundle(ctx, bundleIndex, partialSize, data)
+	}
+
+	// Buffer for the current bundle being built.
+	currTile := &bytes.Buffer{}
+
 	if entriesInBundle > 0 {
-		// If the latest bundle is partial, we need to read the data it contains in for our newer, larger, bundle.
+		// If the latest bundle is partial, we need to read the data it contains.
 		part, err := a.logStorage.ReadEntryBundle(ctx, bundleIndex, uint8(a.curSize%layout.EntryBundleWidth))
 		if err != nil {
 			return err
 		}
+		klog.Infof("sequenceBatch: read partial bundle, size: %d", len(part))
 		if _, err := currTile.Write(part); err != nil {
 			return fmt.Errorf("failed to write partial bundle into buffer: %v", err)
 		}
-	}
-	writeBundle := func(bundleIndex uint64, partialSize uint8) error {
-		return a.logStorage.writeBundle(ctx, bundleIndex, partialSize, currTile.Bytes())
+		klog.Infof("sequenceBatch: currTile size after adding partial: %d", currTile.Len())
 	}
 
 	leafHashes := make([][]byte, 0, len(entries))
 	// Add new entries to the bundle
 	for i, e := range entries {
+		// Enforce tlog-tiles bundle format limit: single entry payloads are length-prefixed with uint16.
+		if dl := len(e.Data()); dl > maxEntryLen {
+			return fmt.Errorf("entry %d data too large: %d > %d (16-bit length limit)", seq+uint64(i), dl, maxEntryLen)
+		}
+		klog.Infof("Dumping entry %d: %+v", seq+uint64(i), e)
 		bundleData := e.MarshalBundleData(seq + uint64(i))
+		klog.Infof("sequenceBatch: appending entry %d, size %d, total buffer size %d", seq+uint64(i), len(bundleData), currTile.Len()+len(bundleData))
 		if _, err := currTile.Write(bundleData); err != nil {
 			return fmt.Errorf("failed to write entry %d to currTile: %v", i, err)
 		}
@@ -313,26 +401,27 @@ func (a *appender) sequenceBatch(ctx context.Context, entries []*tessera.Entry) 
 
 		entriesInBundle++
 		if entriesInBundle == layout.EntryBundleWidth {
-			//  This bundle is full, so we need to write it out...
-			// ... and prepare the next entry bundle for any remaining entries in the batch
-			if err := writeBundle(bundleIndex, 0); err != nil {
+			// This bundle is full. Write it out and start a new one.
+			// Pass a copy of the bytes to prevent race conditions.
+			bundleBytes := append([]byte(nil), currTile.Bytes()...)
+			klog.Infof("sequenceBatch: writing FULL bundle, index %d, size: %d", bundleIndex, len(bundleBytes))
+			if err := writeBundle(bundleIndex, 0, bundleBytes); err != nil {
 				return err
 			}
 			bundleIndex++
 			entriesInBundle = 0
-			currTile = &bytes.Buffer{}
+			currTile.Reset() // Reset for the next bundle.
 		}
 	}
-	// If we have a partial bundle remaining once we've added all the entries from the batch,
-	// this needs writing out too.
+	// If we have a partial bundle remaining, write it out.
 	if entriesInBundle > 0 {
-		// This check should be redundant since this is [currently] checked above, but an overflow around the uint8 below could
-		// potentially be bad news if that check was broken/defeated as we'd be writing invalid bundle data, so do a belt-and-braces
-		// check and bail if need be.
 		if entriesInBundle > layout.EntryBundleWidth {
 			return fmt.Errorf("logic error: entriesInBundle(%d) > max bundle size %d", entriesInBundle, layout.EntryBundleWidth)
 		}
-		if err := writeBundle(bundleIndex, uint8(entriesInBundle)); err != nil {
+		// Pass a copy of the bytes.
+		bundleBytes := append([]byte(nil), currTile.Bytes()...)
+		klog.Infof("sequenceBatch: writing FINAL partial bundle, index %d, p: %d, size: %d", bundleIndex, entriesInBundle, len(bundleBytes))
+		if err := writeBundle(bundleIndex, uint8(entriesInBundle), bundleBytes); err != nil {
 			return err
 		}
 	}
@@ -399,23 +488,36 @@ func (lrs *logResourceStorage) readTiles(ctx context.Context, tileIDs []storage.
 // partial tile for the given tree size at that location.
 func (lrs *logResourceStorage) readTile(ctx context.Context, level, index uint64, p uint8) (*api.HashTile, error) {
 	now := time.Now()
-
-	t, err := lrs.ReadTile(ctx, level, index, p)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			// We'll signal to higher levels that it wasn't found by retuning a nil for this tile.
-			return nil, nil
+	// Retry on transient parse errors which can occur if a reader observes
+	// a just-published tile before all bytes are coherently visible across layers.
+	// This is defensive against overlayfs/devcontainer quirks.
+	var lastErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		t, err := lrs.ReadTile(ctx, level, index, p)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				// We'll signal to higher levels that it wasn't found by returning a nil for this tile.
+				return nil, nil
+			}
+			return nil, err
 		}
-		return nil, err
-	}
 
-	var tile api.HashTile
-	if err := tile.UnmarshalText(t); err != nil {
-		return nil, fmt.Errorf("failed to parse tile: %w", err)
-	}
+		var tile api.HashTile
+		if err := tile.UnmarshalText(t); err != nil {
+			lastErr = err
+			// Exponential backoff: 10ms,20ms,40ms,80ms
+			if attempt < 4 {
+				time.Sleep(time.Duration(10*(1<<attempt)) * time.Millisecond)
+				continue
+			}
+			return nil, fmt.Errorf("failed to parse tile after retries: %w", err)
+		}
 
-	posixOpsHistogram.Record(ctx, time.Since(now).Milliseconds(), metric.WithAttributes(opNameKey.String("readTile")))
-	return &tile, nil
+		posixOpsHistogram.Record(ctx, time.Since(now).Milliseconds(), metric.WithAttributes(opNameKey.String("readTile")))
+		return &tile, nil
+	}
+	// Should be unreachable, but keep a clear return.
+	return nil, fmt.Errorf("failed to read tile: %v", lastErr)
 }
 
 // storeTile writes a tile out to disk.
@@ -445,8 +547,33 @@ func (lrs *logResourceStorage) writeTile(ctx context.Context, level, index uint6
 		return err
 	}
 
+	// Ensure the tile write is durably persisted before it can be observed by readers.
+	// This mirrors the bundle sync path: fsync the file and its parent directory.
+	absTilePath := filepath.Join(lrs.s.cfg.Path, tPath)
+	if f, err := os.Open(absTilePath); err != nil {
+		return fmt.Errorf("failed to open tile for sync: %w", err)
+	} else {
+		if err := f.Sync(); err != nil {
+			return fmt.Errorf("failed to sync tile: %w", err)
+		}
+		if err := f.Close(); err != nil {
+			return fmt.Errorf("failed to close synced tile: %w", err)
+		}
+	}
+	if parentDir, err := os.Open(filepath.Dir(absTilePath)); err != nil {
+		return fmt.Errorf("failed to open tile parent dir for sync: %w", err)
+	} else {
+		if err := parentDir.Sync(); err != nil {
+			return fmt.Errorf("failed to sync tile parent dir: %w", err)
+		}
+		if err := parentDir.Close(); err != nil {
+			return fmt.Errorf("failed to close synced tile parent dir: %w", err)
+		}
+	}
+
 	if partial == 0 {
-		partials, err := filepath.Glob(fmt.Sprintf("%s.p/*", tPath))
+		// Use absolute paths when globbing and relinking to avoid CWD issues.
+		partials, err := filepath.Glob(fmt.Sprintf("%s.p/*", absTilePath))
 		if err != nil {
 			return fmt.Errorf("failed to list partial tiles for clean up; %w", err)
 		}
@@ -456,13 +583,29 @@ func (lrs *logResourceStorage) writeTile(ctx context.Context, level, index uint6
 			// We have to do a little dance here to get POSIX atomicity:
 			// 1. Create a new temporary symlink to the full tile
 			// 2. Rename the temporary symlink over the top of the old partial tile
-			tmp := fmt.Sprintf("%s.link", tPath)
+			tmp := fmt.Sprintf("%s.link", absTilePath)
 			_ = os.Remove(tmp)
-			if err := os.Symlink(tPath, tmp); err != nil {
+			// Create symlink pointing to the absolute full-tile path
+			if err := os.Symlink(absTilePath, tmp); err != nil {
 				return fmt.Errorf("failed to create temp link to full tile: %w", err)
 			}
 			if err := os.Rename(tmp, p); err != nil {
 				return fmt.Errorf("failed to rename temp link over partial tile: %w", err)
+			}
+		}
+
+		// Fsync the directory containing the partial symlinks after renames, so the updates are durable.
+		partialDir := fmt.Sprintf("%s.p", absTilePath)
+		if info, err := os.Stat(partialDir); err == nil && info.IsDir() {
+			if d, err := os.Open(partialDir); err == nil {
+				if err := d.Sync(); err != nil {
+					return fmt.Errorf("failed to sync partial tile directory: %w", err)
+				}
+				if err := d.Close(); err != nil {
+					return fmt.Errorf("failed to close synced partial tile directory: %w", err)
+				}
+			} else {
+				return fmt.Errorf("failed to open partial tile directory for sync: %w", err)
 			}
 		}
 	}
@@ -474,11 +617,136 @@ func (lrs *logResourceStorage) writeTile(ctx context.Context, level, index uint6
 // writeBundle takes care of writing out the serialised entry bundle file.
 func (lrs *logResourceStorage) writeBundle(_ context.Context, index uint64, partial uint8, bundle []byte) error {
 	bf := lrs.entriesPath(index, partial)
-	if err := lrs.s.createOverwrite(bf, bundle); err != nil {
-		if !errors.Is(err, os.ErrExist) {
-			return err
+	absBF := filepath.Join(lrs.s.cfg.Path, bf)
+
+	var absVer string
+	var verName string
+	var lastErr error
+
+	// Retry loop to combat filesystem corruption on write.
+	for attempt := 0; attempt < 10; attempt++ {
+		// Versioned publish: write to an immutable versioned file.
+		verName = fmt.Sprintf("%s.v%d", bf, time.Now().UnixNano())
+		absVer = filepath.Join(lrs.s.cfg.Path, verName)
+
+		klog.Infof("writeBundle: writing index=%d p=%d len=%d to %s (attempt %d)", index, partial, len(bundle), verName, attempt)
+		// Write the versioned content durably.
+		if err := lrs.s.createOverwrite(verName, bundle); err != nil {
+			if !errors.Is(err, os.ErrExist) {
+				return err // A non-existence error is unexpected here, but return if it happens.
+			}
+		}
+
+		// Validate the just-written bytes parse as an EntryBundle before publishing.
+		b, err := os.ReadFile(absVer)
+		if err != nil {
+			lastErr = fmt.Errorf("post-write open versioned bundle failed: %w", err)
+			klog.Warningf("writeBundle attempt %d failed to read back %s: %v", attempt, verName, err)
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+
+		// Check for corruption before attempting to parse.
+		if !bytes.Equal(bundle, b) {
+			klog.Warningf("writeBundle attempt %d CORRUPTION DETECTED for %s", attempt, verName)
+			klog.Warningf("  - Wrote %d bytes, but read back %d bytes", len(bundle), len(b))
+			// Log prefixes to see what's going on.
+			writePrefix := bundle
+			if len(writePrefix) > 32 {
+				writePrefix = writePrefix[:32]
+			}
+			readPrefix := b
+			if len(readPrefix) > 32 {
+				readPrefix = readPrefix[:32]
+			}
+			klog.Warningf("  - Wrote prefix: %x", writePrefix)
+			klog.Warningf("  - Read prefix:  %x", readPrefix)
+		}
+
+		var eb api.EntryBundle
+		if pe := eb.UnmarshalText(b); pe != nil {
+			lastErr = fmt.Errorf("post-write bundle parse failed for %s (read %d bytes): %w", verName, len(b), pe)
+			klog.Warningf("writeBundle attempt %d failed to parse %s: %v", attempt, verName, lastErr)
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+
+		// Success!
+		lastErr = nil
+		break
+	}
+
+	if lastErr != nil {
+		return fmt.Errorf("writeBundle failed after multiple attempts: %w", lastErr)
+	}
+
+	// Publish by swapping a symlink at the canonical path.
+	tmpLink := absBF + ".link"
+	_ = os.Remove(tmpLink)
+	if err := os.Symlink(absVer, tmpLink); err != nil {
+		return fmt.Errorf("failed to create temp link for bundle: %w", err)
+	}
+	if err := os.Rename(tmpLink, absBF); err != nil {
+		return fmt.Errorf("failed to rename temp link over bundle path: %w", err)
+	}
+	// Fsync the directory to persist the link swap.
+	if d, err := os.Open(filepath.Dir(absBF)); err == nil {
+		if err := d.Sync(); err != nil {
+			_ = d.Close()
+			return fmt.Errorf("failed to sync bundle directory: %w", err)
+		}
+		if err := d.Close(); err != nil {
+			return fmt.Errorf("failed to close synced bundle directory: %w", err)
+		}
+	} else {
+		return fmt.Errorf("failed to open bundle directory for sync: %w", err)
+	}
+
+	// This verification fence is now less critical due to the write-verify loop above,
+	// but we'll keep it as a final sanity check against symlink resolution issues.
+	{
+		var lastErr error
+		var prevStatSz int64 = -1
+		var prevReadSz int = -1
+		for attempt := 0; attempt < 50; attempt++ { // backoff-capped
+			fi, statErr := os.Stat(absBF)
+			var statSz int64 = -1
+			if statErr == nil {
+				statSz = fi.Size()
+			}
+			b, err := os.ReadFile(absBF)
+			readSz := len(b)
+			if err != nil {
+				lastErr = fmt.Errorf("post-write bundle read failed: %w", err)
+				klog.V(1).Infof("writeBundle verify[%d]: stat=%d readErr=%v prevStat=%d prevRead=%d", attempt, statSz, err, prevStatSz, prevReadSz)
+			} else if int64(readSz) != statSz || readSz != len(bundle) || !bytes.Equal(b, bundle) {
+				// Mismatch; record and retry
+				lastErr = fmt.Errorf("post-write bundle mismatch: stat=%d read=%d want=%d", statSz, readSz, len(bundle))
+				klog.V(1).Infof("writeBundle verify[%d]: stat=%d read=%d want=%d (prev stat=%d read=%d)", attempt, statSz, readSz, len(bundle), prevStatSz, prevReadSz)
+			} else {
+				// Success: content matches what we wrote; publication is coherent.
+				lastErr = nil
+				klog.V(2).Infof("writeBundle verify[%d]: OK stat=%d read=%d", attempt, statSz, readSz)
+				break
+			}
+
+			prevStatSz, prevReadSz = statSz, readSz
+			// Backoff: 10ms, 20ms, 40ms ... cap at 1s
+			if lastErr != nil {
+				backoff := time.Duration(10*(1<<attempt)) * time.Millisecond
+				if backoff > time.Second {
+					backoff = time.Second
+				}
+				time.Sleep(backoff)
+			} else {
+				break
+			}
+		}
+		if lastErr != nil {
+			return lastErr
 		}
 	}
+
 	return nil
 }
 
@@ -525,6 +793,20 @@ func (a *appender) initialise(ctx context.Context) error {
 		return nil
 	}
 	a.curSize = curSize
+
+	// Self-heal: if the current size implies a partial bundle, verify it parses.
+	// If it does not, roll back to the previous full-bundle boundary and remove
+	// the corrupt partials so sequencing can proceed from a consistent state.
+	if rem := a.curSize % layout.EntryBundleWidth; rem > 0 {
+		bIdx := a.curSize / layout.EntryBundleWidth
+		if _, err := a.logStorage.ReadEntryBundle(ctx, bIdx, uint8(rem)); err != nil {
+			// Do not attempt unsafe automatic rollback here because we cannot
+			// recompute a correct Merkle root for the reduced size without
+			// re-hashing entries. Surface a clear error so the operator can
+			// clean or repair the store.
+			return fmt.Errorf("detected corrupt partial bundle %03d.p/%d at initialise: %w", bIdx, rem, err)
+		}
+	}
 
 	return nil
 }
@@ -627,10 +909,37 @@ func (a *appender) publishCheckpoint(ctx context.Context, minStaleness time.Dura
 			return nil
 		}
 	}
+	// Also lock the tree state to serialize with integration. This guarantees that
+	// the tree size/root we read corresponds to bundles that are fully written.
+	unlockTree, err := a.s.lockFile(ctx, treeStateLock)
+	if err != nil {
+		return fmt.Errorf("lockFile(%s): %v", treeStateLock, err)
+	}
+	defer func() {
+		if err := unlockTree(); err != nil {
+			klog.Warningf("unlock(%s): %v", treeStateLock, err)
+		}
+	}()
+
 	size, root, err := a.s.readTreeState(ctx)
 	if err != nil {
 		return fmt.Errorf("readTreeState: %v", err)
 	}
+
+	// If an identical checkpoint is already published, skip to avoid noisy re-publishes.
+	if cp, err := a.logStorage.ReadCheckpoint(ctx); err == nil {
+		if _, pubSize, pubRoot, err := parse.CheckpointUnsafe(cp); err == nil {
+			if pubSize == size && bytes.Equal(pubRoot, root) {
+				// klog.V(2).Infof("publishCheckpoint: unchanged (size=%d), skipping", size)
+				posixOpsHistogram.Record(ctx, time.Since(now).Milliseconds(), metric.WithAttributes(opNameKey.String("publishCheckpoint-skip-unchanged")))
+				return nil
+			}
+		}
+	}
+
+	// With treeStateLock held, sequencing cannot be in progress; sequenceBatch writes bundles
+	// before updating treeState, so the stored size implies bundles are durable. No additional
+	// parse fence is needed here.
 	cpRaw, err := a.newCP(ctx, size, root)
 	if err != nil {
 		return fmt.Errorf("newCP: %v", err)

@@ -32,6 +32,10 @@ type Entry struct {
 		Identity []byte
 		LeafHash []byte
 		Index    *uint64
+		// Marshalled caches the bundle-encoded form of this entry once produced.
+		// This allows safe retries without depending on mutable Data and lets us
+		// nil out Data to avoid accidental duplication or excessive memory use.
+		Marshalled []byte
 	}
 
 	// marshalForBundle knows how to convert this entry's Data into a marshalled bundle entry.
@@ -58,7 +62,17 @@ func (e Entry) Index() *uint64 { return e.internal.Index }
 // be considered final until the storage Add method has returned successfully with the durably assigned index.
 func (e *Entry) MarshalBundleData(index uint64) []byte {
 	e.internal.Index = &index
-	return e.marshalForBundle(index)
+	// If we've already marshalled this entry, return the cached result.
+	if e.internal.Marshalled != nil {
+		return e.internal.Marshalled
+	}
+	// Otherwise, marshal using the configured strategy, cache, and clear raw data
+	// to prevent accidental reuse or duplication on retries.
+	r := e.marshalForBundle(index)
+	e.internal.Marshalled = r
+	// Clear the raw data to both avoid stale reuse on re-marshalling and reduce memory.
+	e.internal.Data = nil
+	return r
 }
 
 // NewEntry creates a new Entry object with leaf data.

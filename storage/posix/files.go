@@ -63,7 +63,7 @@ const (
 	// treeStateLock must be held when integrating entries into the tree or writing to the treeState file.
 	treeStateLock = treeStateFile + ".lock"
 
-	minCheckpointInterval = time.Millisecond * 100
+	minCheckpointInterval = time.Millisecond
 
 	// maxEntryLen is the maximum size in bytes for a single entry's data payload
 	// that can be encoded in a tlog-tiles EntryBundle. Entries are length-prefixed
